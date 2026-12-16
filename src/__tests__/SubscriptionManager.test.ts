@@ -371,6 +371,30 @@ describe('SubscriptionManager', () => {
       expect(childChangedCallback).toHaveBeenCalledTimes(1);
     });
 
+    it('generates child_changed for each changed child when a full snapshot replaces the view', () => {
+      const childChangedCallback = vi.fn();
+      manager.subscribe('/boxes', 'child_changed', childChangedCallback);
+
+      manager.handleEvent({
+        ev: 'put',
+        sp: '/boxes',
+        p: '/',
+        v: { a: { v: 0 }, b: { v: 0 }, c: { v: 0 } },
+      } as PutEventMessage);
+
+      // What the server sends after a set of /boxes' parent, or a multi-path update of a query's children.
+      manager.handleEvent({
+        ev: 'put',
+        sp: '/boxes',
+        p: '/',
+        v: { a: { v: 1 }, b: { v: 0 }, c: { v: 1 } },
+      } as PutEventMessage);
+
+      expect(childChangedCallback).toHaveBeenCalledTimes(2);
+      expect(childChangedCallback.mock.calls.map(([snap]) => snap.path)).toEqual(['/boxes/a', '/boxes/c']);
+      expect(childChangedCallback.mock.calls.map(([snap]) => snap.val())).toEqual([{ v: 1 }, { v: 1 }]);
+    });
+
     it('generates child_removed event when child is deleted', () => {
       const childRemovedCallback = vi.fn();
       manager.subscribe('/boxes', 'value', vi.fn());

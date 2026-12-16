@@ -1023,10 +1023,19 @@ export class SubscriptionManager {
 
     if (isFullSnapshot) {
       // Full snapshot - compare all children
+      // The server sends a full snapshot for a write at or above the view's path (a set of a
+      // parent, a multi-path update of a query's children), so changed children are found here.
+      const currentCache = view.getDisplayCache() as Record<string, unknown> | null;
       for (const key of currentOrder) {
+        const prevKey = view.getPreviousChildKey(key);
         if (!previousChildSet.has(key)) {
-          const prevKey = view.getPreviousChildKey(key);
           this.fireChildAdded(view, key, childAddedSubs, prevKey, isVolatile, serverTimestamp);
+        } else if (
+          previousDisplayCache === null ||
+          this.serializeCacheForComparison(previousDisplayCache[key]) !==
+            this.serializeCacheForComparison(currentCache?.[key])
+        ) {
+          this.fireChildChanged(view, key, childChangedSubs, prevKey, isVolatile, serverTimestamp);
         }
       }
       for (const key of previousOrder) {
