@@ -60,6 +60,27 @@ export function getKey(path: string): string | null {
   return normalized.substring(lastSlash + 1);
 }
 
+/** Whether `path` is `ancestor` or below it. Both must be normalized. */
+export function isAtOrBelow(path: string, ancestor: string): boolean {
+  return ancestor === '/' || path === ancestor || path.startsWith(ancestor + '/');
+}
+
+/** `path` relative to `ancestor`, which must be at or above it. */
+export function pathWithin(path: string, ancestor: string): string {
+  if (path === ancestor) return '/';
+  return ancestor === '/' ? path : path.slice(ancestor.length);
+}
+
+/**
+ * The entries of an update() in the order the server applies them. It matters
+ * when one key is inside another: { a: ..., 'a/b': ... }.
+ */
+export function sortedUpdates(values: unknown): Array<[string, unknown]> {
+  return Object.entries(values as Record<string, unknown>)
+    .map(([key, value]): [string, unknown] => [normalizePath(key), value])
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 /**
  * Check if a path is valid (no invalid characters).
  */

@@ -17,7 +17,7 @@
 import type { DataSnapshot } from '../DataSnapshot';
 import { EventType } from '../protocol/constants';
 import { QueryParams } from '../protocol/messages';
-import { getValueAtPath, joinPath, normalizePath, setValueAtPath } from '../utils/path';
+import { getValueAtPath, isAtOrBelow, joinPath, normalizePath, setValueAtPath, sortedUpdates } from '../utils/path';
 import { getSortedKeys, compareKeys, getSortValue, compareEntries, compareValues, createSortEntries, SortEntry } from '../utils/sort';
 
 export type SnapshotCallback = (snapshot: DataSnapshot, previousChildKey?: string | null) => void;
@@ -27,72 +27,50 @@ interface SubscriptionEntry {
   unsubscribe: () => void;
 }
 
-/**
- * Expand path-like keys in an update object into nested structure.
- * Multi-path updates treat keys with '/' as paths.
- * E.g., { 'child/increment': 42 } becomes { child: { increment: 42 } }
- */
-function expandPathKeys(obj: Record<string, unknown>): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-
-  for (const [key, value] of Object.entries(obj)) {
-    if (key.includes('/')) {
-      // Path-like key - expand into nested structure
-      const segments = key.split('/').filter(s => s.length > 0);
-      let current = result;
-      for (let i = 0; i < segments.length - 1; i++) {
-        const segment = segments[i];
-        if (!(segment in current) || typeof current[segment] !== 'object' || current[segment] === null) {
-          current[segment] = {};
-        }
-        current = current[segment] as Record<string, unknown>;
-      }
-      current[segments[segments.length - 1]] = value;
-    } else {
-      // Regular key - just assign
-      result[key] = value;
-    }
-  }
-
-  return result;
-}
-
-/**
- * Deep merge two objects, with source overwriting target.
- * Handles nested path expansions correctly.
- */
-function deepMerge(target: Record<string, unknown>, source: Record<string, unknown>): Record<string, unknown> {
-  const result = { ...target };
-
-  for (const [key, value] of Object.entries(source)) {
-    if (value === null) {
-      // null = delete
-      delete result[key];
-    } else if (
-      value !== null &&
-      typeof value === 'object' &&
-      !Array.isArray(value) &&
-      result[key] !== null &&
-      typeof result[key] === 'object' &&
-      !Array.isArray(result[key])
-    ) {
-      // Both are objects - deep merge
-      result[key] = deepMerge(result[key] as Record<string, unknown>, value as Record<string, unknown>);
-    } else {
-      // Overwrite
-      result[key] = value;
-    }
-  }
-
-  return result;
-}
-
 /** A pending write operation that hasn't been ACKed yet */
 export interface PendingWriteEntry {
   requestId: string;
   relativePath: string;  // Relative to this View's path ('/' for the view itself)
   value: unknown;
   operation: 'set' | 'update' | 'delete';
+}
+
+/**
+ * How long a volatile write hides what the server sends for its path. The
+ * server echoes volatile writes late and doesn't say whose they are, so without
+ * this a value being written many times a second would keep jumping back.
+ */
+const VOLATILE_HOLD_MS = 1000;
+
+/** This client's latest volatile write to a path. It is never acked. */
+interface VolatileWrite {
+  relativePath: string;
+  value: unknown; // null = delete
+  time: number;
+  /** Whether the server sent something for the path since, which then replaces it */
+  answered: boolean;
+}
+
+/**
+ * What the server stores for a written value: no nulls, and no objects without
+ * children. Returns null if nothing is left.
+ */
+function withoutNulls(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const items = value.map(withoutNulls);
+    return items.some((item) => item !== null) ? items : null;
+  }
+
+  const result: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    const kept = withoutNulls(child);
+    if (kept !== null) result[key] = kept;
+  }
+  // A priority needs a value to belong to
+  const hasValue = Object.keys(result).some((key) => key !== '.priority');
+  return hasValue ? result : null;
 }
 
 export class View {
@@ -114,8 +92,18 @@ export class View {
   /** Whether we've received the initial snapshot from the server */
   private _hasReceivedInitialSnapshot = false;
 
+  /**
+   * Whether the server cache is waiting for a snapshot: none has arrived yet, or
+   * the connection dropped since the last one. Until then the server sends no
+   * events for this View, so an acked write has to be kept locally.
+   */
+  private _awaitingSnapshot = true;
+
   /** Pending write operations that haven't been ACKed yet (for local-first) */
   private _pendingWriteData: PendingWriteEntry[] = [];
+
+  /** Volatile writes shown over the server's value, at most one per path */
+  private _volatileWrites: VolatileWrite[] = [];
 
   /** Cached display value (server + pending writes merged) - invalidated when either changes */
   private _displayCacheValid = false;
@@ -262,6 +250,7 @@ export class View {
     // Deep clone to ensure this View has its own copy (important for multi-view)
     this._serverCache = this.deepClone(value);
     this._hasReceivedInitialSnapshot = true;
+    this._awaitingSnapshot = false;
     this.invalidateDisplayCache();
   }
 
@@ -305,7 +294,7 @@ export class View {
   private computeMergedCache(): unknown {
     let result: unknown;
 
-    if (this._pendingWriteData.length === 0) {
+    if (!this.hasLocalWrites()) {
       result = this._serverCache;
     } else {
       // Deep clone server cache to avoid mutations
@@ -314,6 +303,9 @@ export class View {
       // Apply each pending write in order
       for (const write of this._pendingWriteData) {
         result = this.applyWrite(result, write);
+      }
+      for (const { relativePath, value } of this._volatileWrites) {
+        result = this.applyWrite(result, { requestId: '', relativePath, value, operation: 'set' });
       }
     }
 
@@ -502,32 +494,19 @@ export class View {
     }
 
     if (operation === 'set') {
-      if (relativePath === '/') {
-        return value;
-      }
-      return this.setAtPath(base, relativePath, value);
+      return value === null ? this.deleteAtPath(base, relativePath) : this.setAtPath(base, relativePath, value);
     }
 
     if (operation === 'update') {
-      // Expand path-like keys (e.g., 'child/increment' -> { child: { increment: ... } })
-      const expanded = expandPathKeys(value as Record<string, unknown>);
-
-      if (relativePath === '/') {
-        // Merge at root using deep merge (handles nested structures correctly)
-        if (base === null || base === undefined || typeof base !== 'object') {
-          base = {};
-        }
-        return deepMerge(base as Record<string, unknown>, expanded);
+      // Like the server, an update replaces each key's whole value. A key can
+      // be a path ('child/count'), which leaves its siblings alone.
+      const prefix = relativePath === '/' ? '' : relativePath;
+      let result = base;
+      for (const [key, child] of sortedUpdates(value)) {
+        const childPath = normalizePath(prefix + key);
+        result = child === null ? this.deleteAtPath(result, childPath) : this.setAtPath(result, childPath, child);
       }
-      // Get current value at path, merge, set back
-      const current = getValueAtPath(base, relativePath);
-      let merged: unknown;
-      if (current && typeof current === 'object' && !Array.isArray(current)) {
-        merged = deepMerge(current as Record<string, unknown>, expanded);
-      } else {
-        merged = expanded;
-      }
-      return this.setAtPath(base, relativePath, merged);
+      return result;
     }
 
     return base;
@@ -565,36 +544,21 @@ export class View {
   }
 
   /**
-   * Delete a value at a path in an object.
+   * Delete a value at a path in an object. Like on the server, a parent left
+   * without children is gone too. Doesn't change `obj`.
    */
   private deleteAtPath(obj: unknown, path: string): unknown {
-    if (path === '/' || obj === null || obj === undefined || typeof obj !== 'object') {
-      return null;
-    }
+    const remove = (node: unknown, [key, ...rest]: string[]): unknown => {
+      if (key === undefined) return null;
+      if (node === null || typeof node !== 'object' || !(key in node)) return node ?? null;
 
-    const segments = path.split('/').filter(s => s.length > 0);
-    if (segments.length === 0) return null;
-
-    const result = { ...(obj as object) } as Record<string, unknown>;
-
-    if (segments.length === 1) {
-      delete result[segments[0]];
-      return Object.keys(result).length > 0 ? result : null;
-    }
-
-    // Navigate to parent and delete
-    let current: Record<string, unknown> = result;
-    for (let i = 0; i < segments.length - 1; i++) {
-      const key = segments[i];
-      if (current[key] === null || current[key] === undefined || typeof current[key] !== 'object') {
-        return result; // Path doesn't exist
-      }
-      current[key] = { ...(current[key] as object) };
-      current = current[key] as Record<string, unknown>;
-    }
-
-    delete current[segments[segments.length - 1]];
-    return result;
+      const result = { ...node } as Record<string, unknown>;
+      const child = remove(result[key], rest);
+      if (child === null) delete result[key];
+      else result[key] = child;
+      return Object.keys(result).some((k) => k !== '.priority') ? result : null;
+    };
+    return remove(obj ?? null, path.split('/').filter((segment) => segment.length > 0));
   }
 
   /**
@@ -638,7 +602,7 @@ export class View {
         return { value: displayCache, found: true };
       }
       // Even if cache is null/undefined, if we have received initial snapshot, we "found" null
-      if (this._hasReceivedInitialSnapshot || this._pendingWriteData.length > 0) {
+      if (this._hasReceivedInitialSnapshot || this.hasLocalWrites()) {
         // Convert undefined to null (null = no data at path)
         return { value: displayCache ?? null, found: true };
       }
@@ -651,7 +615,7 @@ export class View {
         ? normalized
         : normalized.slice(this.path.length);
 
-      if (this._hasReceivedInitialSnapshot || this._pendingWriteData.length > 0) {
+      if (this._hasReceivedInitialSnapshot || this.hasLocalWrites()) {
         const extractedValue = getValueAtPath(displayCache, relativePath);
         // Convert undefined to null (null = no data at path)
         return { value: extractedValue ?? null, found: true };
@@ -677,6 +641,12 @@ export class View {
     const segments = relativePath.split('/').filter((s) => s.length > 0);
     if (segments.length === 0) return;
 
+    if (value === null) {
+      this._serverCache = this.deleteAtPath(this._serverCache, relativePath);
+      this.invalidateDisplayCache();
+      return;
+    }
+
     // Ensure serverCache is an object
     if (this._serverCache === null || this._serverCache === undefined || typeof this._serverCache !== 'object') {
       this._serverCache = {};
@@ -686,22 +656,10 @@ export class View {
 
     if (segments.length === 1) {
       // Direct child update
-      if (value === null) {
-        delete cache[segments[0]];
-      } else {
-        cache[segments[0]] = value;
-      }
+      cache[segments[0]] = value;
     } else {
       // Nested update
-      if (value === null) {
-        setValueAtPath(cache, relativePath, undefined);
-      } else {
-        const childKey = segments[0];
-        if (!(childKey in cache)) {
-          cache[childKey] = {};
-        }
-        setValueAtPath(cache, relativePath, value);
-      }
+      setValueAtPath(cache, relativePath, value);
     }
 
     this.invalidateDisplayCache();
@@ -719,6 +677,11 @@ export class View {
    */
   get hasReceivedInitialSnapshot(): boolean {
     return this._hasReceivedInitialSnapshot;
+  }
+
+  /** Whether the data may be out of date until a snapshot arrives. */
+  get awaitingSnapshot(): boolean {
+    return this._awaitingSnapshot;
   }
 
   // ============================================
@@ -803,15 +766,13 @@ export class View {
    * Get current pending write IDs (to include in pw field).
    */
   getPendingWriteIds(): string[] {
-    // Filter out volatile writes (empty requestId)
-    return this._pendingWriteData
-      .filter(w => w.requestId !== '')
-      .map(w => w.requestId);
+    return this._pendingWriteData.map(w => w.requestId);
   }
 
   /**
    * Add a pending write with its data.
    * This is used for local-first writes - the write is applied to displayCache immediately.
+   * A volatile write has no request ID ('').
    */
   addPendingWriteData(
     requestId: string,
@@ -819,8 +780,69 @@ export class View {
     value: unknown,
     operation: 'set' | 'update' | 'delete'
   ): void {
-    this._pendingWriteData.push({ requestId, relativePath, value, operation });
+    // It replaces what volatile writes show at or below the paths it writes
+    const written =
+      operation === 'update'
+        ? sortedUpdates(value).map(([key, child]): [string, unknown] => [joinPath(relativePath, key), child])
+        : [[normalizePath(relativePath), operation === 'delete' ? null : value] as [string, unknown]];
+    for (const [path, child] of written) {
+      this._volatileWrites = this._volatileWrites.filter((w) => !isAtOrBelow(w.relativePath, path));
+      if (requestId === '') {
+        this._volatileWrites.push({
+          relativePath: path,
+          value: withoutNulls(child),
+          time: Date.now(),
+          answered: false,
+        });
+      }
+    }
+    if (requestId === '') {
+      this.invalidateDisplayCache();
+      return;
+    }
+
+    // An update's own nulls are deletes, which applyWrite() handles
+    const stored =
+      operation === 'update'
+        ? Object.fromEntries(Object.entries(value as object).map(([key, child]) => [key, withoutNulls(child)]))
+        : withoutNulls(value);
+    this._pendingWriteData.push({ requestId, relativePath, value: stored, operation });
     this.invalidateDisplayCache();
+  }
+
+  /** Whether the display shows any local write, pending or volatile. */
+  private hasLocalWrites(): boolean {
+    return this._pendingWriteData.length > 0 || this._volatileWrites.length > 0;
+  }
+
+  /** Volatile writes shown over the server's value. */
+  getVolatileWrites(): ReadonlyArray<Pick<VolatileWrite, 'relativePath' | 'value'>> {
+    return this._volatileWrites;
+  }
+
+  /** Note that the server sent a value for a path, which replaces volatile writes there. */
+  answerVolatileWrites(relativePath: string): void {
+    for (const write of this._volatileWrites) {
+      if (isAtOrBelow(write.relativePath, relativePath) || isAtOrBelow(relativePath, write.relativePath)) {
+        write.answered = true;
+      }
+    }
+    this.dropAnsweredVolatileWrites();
+  }
+
+  /** Show the server's value for volatile writes that it answered and that were held long enough. */
+  dropAnsweredVolatileWrites(): void {
+    const now = Date.now();
+    const kept = this._volatileWrites.filter((w) => !w.answered || now - w.time < VOLATILE_HOLD_MS);
+    if (kept.length === this._volatileWrites.length) return;
+    this._volatileWrites = kept;
+    this.invalidateDisplayCache();
+  }
+
+  /** Milliseconds until dropAnsweredVolatileWrites() has something to do, or null. */
+  get volatileHoldLeft(): number | null {
+    const answered = this._volatileWrites.filter((w) => w.answered).map((w) => w.time);
+    return answered.length > 0 ? Math.max(0, Math.min(...answered) + VOLATILE_HOLD_MS - Date.now()) : null;
   }
 
   /**
@@ -833,6 +855,21 @@ export class View {
     this._pendingWriteData.splice(idx, 1);
     this.invalidateDisplayCache();
     return true;
+  }
+
+  /**
+   * Remove a pending write the server has acknowledged. While waiting for a
+   * snapshot, the write is moved to the server cache, so the View doesn't go
+   * back to the older value until the snapshot arrives.
+   */
+  ackPendingWrite(requestId: string): boolean {
+    if (this._awaitingSnapshot) {
+      const write = this._pendingWriteData.find((w) => w.requestId === requestId);
+      if (write) {
+        this._serverCache = this.applyWrite(this.deepClone(this._serverCache), write);
+      }
+    }
+    return this.removePendingWrite(requestId);
   }
 
   /**
@@ -849,8 +886,7 @@ export class View {
    * Check if this View has pending writes.
    */
   hasPendingWrites(): boolean {
-    // Only count non-volatile writes (those with a requestId)
-    return this._pendingWriteData.some(w => w.requestId !== '');
+    return this._pendingWriteData.length > 0;
   }
 
   /**
@@ -872,12 +908,21 @@ export class View {
   // ============================================
 
   /**
+   * Keep the server cache, but expect a new snapshot to replace it.
+   * Used when the connection closes.
+   */
+  markAwaitingSnapshot(): void {
+    this._awaitingSnapshot = true;
+  }
+
+  /**
    * Clear the server cache but preserve callbacks and pending writes.
-   * Used during reconnection.
+   * Used when the server no longer allows this View's data to be read.
    */
   clearServerCache(): void {
     this._serverCache = null;
     this._hasReceivedInitialSnapshot = false;
+    this._awaitingSnapshot = true;
     this.invalidateDisplayCache();
     // Note: pending writes are preserved for retry on reconnect
   }
@@ -890,7 +935,9 @@ export class View {
     this._serverCache = null;
     this._orderedChildren = [];
     this._hasReceivedInitialSnapshot = false;
+    this._awaitingSnapshot = true;
     this._pendingWriteData = [];
+    this._volatileWrites = [];
     this._displayCacheValid = false;
     this._displayCache = null;
   }

@@ -30,9 +30,16 @@ import { normalizePath } from './utils/path';
 import { validatePath, validateWriteData, validateWriteSize, validateVolatileWriteSize } from './utils/validation';
 import { isVolatilePath } from './utils/volatile';
 
+/**
+ * An auth token, or a function that returns one. A function is called on every
+ * connect and reconnect, so tokens that expire can be refreshed. Return null to
+ * connect anonymously.
+ */
+export type TokenSource = string | (() => string | null | Promise<string | null>);
+
 export interface ConnectOptions {
-  /** User's auth token (from your auth system) */
-  token?: string;
+  /** User's auth token (from your auth system), or a function that returns one */
+  token?: TokenSource;
 
   /** Connect anonymously (server assigns a UID) */
   anonymous?: boolean;
@@ -66,6 +73,45 @@ export interface ConnectOptions {
    * Default: 2000 (2 seconds)
    */
   webtransportTimeout?: number;
+}
+
+/**
+ * Whether a connection failed because the server refused it (a bad token, say),
+ * as opposed to the server not being reached or not answering.
+ */
+function isServerRejection(error: unknown): boolean {
+  return error instanceof LarkError && error.code !== 'timeout' && error.code !== ErrorCode.NOT_CONNECTED;
+}
+
+/** Whether the server refused the token. */
+function isTokenRejection(error: unknown): boolean {
+  return error instanceof LarkError && error.code === ErrorCode.AUTH_FAILED;
+}
+
+/**
+ * Whether the server refused the token itself. It answers "authentication
+ * failed" when it couldn't check the token, which can pass.
+ */
+function isTokenInvalid(error: unknown): boolean {
+  return isTokenRejection(error) && (error as LarkError).message !== 'authentication failed';
+}
+
+/** Get the token from a string or function. Returns '' for anonymous. */
+async function resolveToken(source: TokenSource): Promise<string> {
+  if (typeof source !== 'function') return source;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new LarkError('timeout', `The token function did not finish within ${TOKEN_TIMEOUT_MS}ms`)),
+      TOKEN_TIMEOUT_MS
+    );
+  });
+  try {
+    return (await Promise.race([source(), timeout])) || '';
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export interface AuthInfo {
@@ -127,6 +173,22 @@ export type TransactionObject = Record<string, unknown>;
  */
 type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'joined' | 'authenticated' | 'reconnecting';
 
+/** A signIn() made without a connection. The next attempt uses it. */
+interface HeldSignIn {
+  tokenSource: TokenSource;
+  resolve: () => void;
+  reject: (error: Error) => void;
+}
+
+/** What a connection attempt signs in with */
+interface Credentials {
+  /** The auth version this was read at, to notice a later signIn() or signOut() */
+  version: number;
+  token: string;
+  /** Set if this comes from a held signIn() */
+  signIn: HeldSignIn | null;
+}
+
 /** Callback for .info path subscriptions */
 type InfoCallback = (snapshot: DataSnapshot) => void;
 
@@ -140,6 +202,9 @@ interface InfoSubscription {
 const RECONNECT_BASE_DELAY_MS = 1000; // Start with 1 second
 const RECONNECT_MAX_DELAY_MS = 30000; // Cap at 30 seconds
 const RECONNECT_JITTER_FACTOR = 0.5; // Add up to 50% random jitter
+
+// How long a token function may take before the attempt fails and is retried
+const TOKEN_TIMEOUT_MS = 30000;
 
 /**
  * Resolve the `secure` option to a concrete boolean.
@@ -280,8 +345,11 @@ export class LarkDatabase {
   private _transportType: 'websocket' | 'webtransport' | null = null;
 
   // Auth state
-  private _currentToken: string; // Token for auth (empty string = anonymous)
+  private _tokenSource: TokenSource; // Token for auth (empty string = anonymous)
   private _isAnonymous: boolean; // True if connected anonymously
+  // Counts signIn() and signOut() calls, so that the latest one wins
+  private _authVersion = 0;
+  private _heldSignIn: HeldSignIn | null = null;
 
   // Reconnection state
   private _connectionId: string | null = null;
@@ -289,6 +357,9 @@ export class LarkDatabase {
   private _intentionalDisconnect = false;
   private _reconnectAttempt = 0;
   private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  // Set when a connection fails for good or before listeners were subscribed, so
+  // whichever attempt succeeds subscribes them.
+  private _restoreOnConnect = false;
 
   private transport: Transport | null = null;
   private messageQueue: MessageQueue;
@@ -351,7 +422,7 @@ export class LarkDatabase {
     this._connectOptions = options;
     this._domain = options.domain || DEFAULT_LARK_DOMAIN;
     this._secure = resolveSecure(options.secure);
-    this._currentToken = options.token || '';
+    this._tokenSource = options.token || '';
     this._isAnonymous = !options.token && options.anonymous !== false;
 
     // Initialize subscription manager callbacks
@@ -360,6 +431,7 @@ export class LarkDatabase {
       sendSubscribe: this.sendSubscribeMessage.bind(this),
       sendUnsubscribe: this.sendUnsubscribeMessage.bind(this),
       createSnapshot: this.createSnapshot.bind(this),
+      onDenied: this.handleError.bind(this),
     });
   }
 
@@ -499,17 +571,25 @@ export class LarkDatabase {
       throw new LarkError(ErrorCode.NOT_CONNECTED, 'Database is offline; call goOnline() to reconnect');
     }
 
-    // Need to connect
+    // Need to connect. This replaces any retry that is waiting.
     this._intentionalDisconnect = false;
-    this._connectionPromise = this.performConnect(this._databaseId, this._connectOptions);
+    return this.startAttempt();
+  }
 
-    try {
-      await this._connectionPromise;
-    } catch (error) {
-      // Clear promise so next attempt can retry
-      this._connectionPromise = null;
-      throw error;
-    }
+  /**
+   * Start a connection attempt, and share its promise until it settles.
+   * If the attempt fails, performConnect has already scheduled any retry.
+   */
+  private startAttempt(): Promise<void> {
+    this.cancelScheduledReconnect();
+    const isReconnect = this._state === 'reconnecting';
+    const attempt = this.performConnect(this._databaseId, this._connectOptions, isReconnect);
+    this._connectionPromise = attempt;
+    const done = () => {
+      if (this._connectionPromise === attempt) this._connectionPromise = null;
+    };
+    attempt.then(done, done);
+    return attempt;
   }
 
   /**
@@ -528,6 +608,10 @@ export class LarkDatabase {
     const generation = ++this._transportGeneration;
 
     try {
+      // Step 0: Get the token first, so a slow refresh can't time out the join
+      let credentials = await this.getCredentials();
+      if (this.isSuperseded(generation)) throw new Error('Connection closed');
+
       // Construct server URL from database ID
       // Format: "projectId/databaseName" -> "wss://projectId.larkdb.net/ws"
       // When `secure: false`, use "ws://" instead (for local dev).
@@ -552,6 +636,11 @@ export class LarkDatabase {
         }
       );
 
+      if (this.isSuperseded(generation)) {
+        transportResult.transport.close();
+        throw new Error('Connection closed');
+      }
+
       this.transport = transportResult.transport;
       this._transportType = transportResult.type;
       this._state = 'connected';
@@ -574,7 +663,6 @@ export class LarkDatabase {
       // Wait for join complete (returns volatile paths and connection ID)
       const joinResponse = (await this.messageQueue.registerRequest(joinRequestId)) as JoinCompleteResponse;
       this._volatilePaths = joinResponse.volatilePaths;
-      this._connectionId = joinResponse.connectionId;
 
       // Calculate server time offset (for .info/serverTimeOffset)
       if (joinResponse.serverTime != null) {
@@ -583,25 +671,43 @@ export class LarkDatabase {
 
       this._state = 'joined';
 
-      // Step 4: Send auth message (REQUIRED - even for anonymous)
-      const authRequestId = this.messageQueue.nextRequestId();
-      const authMessage: AuthMessage = {
-        o: 'au',
-        t: this._currentToken ?? '',
-        r: authRequestId,
-      };
+      // Step 4: Authenticate (REQUIRED - even for anonymous). Repeats if signIn()
+      // or signOut() is called meanwhile, so the latest one wins.
+      let authResponse: AuthCompleteResponse;
+      for (;;) {
+        if (credentials.version !== this._authVersion) {
+          credentials = await this.getCredentials();
+          if (this.isSuperseded(generation) || !this.transport) throw new Error('Connection closed');
+        }
+        try {
+          authResponse = await this.authenticate(credentials.token);
+        } catch (error) {
+          if (!isTokenRejection(error)) throw error;
+          // A refused signIn() leaves the user as they were, as it does when connected
+          if (this._heldSignIn === credentials.signIn) this.rejectHeldSignIn(error as Error);
+          if (credentials.version === this._authVersion) throw error;
+          continue;
+        }
+        if (credentials.version === this._authVersion) break;
+      }
 
-      this.send(authMessage);
-
-      // Wait for auth complete (returns UID)
-      const authResponse = (await this.messageQueue.registerRequest(authRequestId)) as AuthCompleteResponse;
+      // The server only knows this ID once auth is accepted. Until then, keep
+      // the previous one, which it recognizes resent writes by.
+      this._connectionId = joinResponse.connectionId;
 
       // Update auth info from auth response
+      const { token, signIn } = credentials;
+      if (signIn) {
+        this._tokenSource = signIn.tokenSource;
+        this._heldSignIn = null;
+      }
+      if (signIn || typeof this._tokenSource === 'function') this._isAnonymous = !token;
       this._auth = {
         uid: authResponse.uid || '',
         provider: this._isAnonymous ? 'anonymous' : 'custom',
         token: {}, // Token claims would need to be decoded from the token if needed
       };
+      signIn?.resolve();
 
       // Send writes made before the connection was ready, in order, before any
       // write made from here on.
@@ -617,37 +723,88 @@ export class LarkDatabase {
       this.fireConnectionStateChange();
 
       // On reconnect, restore subscriptions and retry pending writes
-      if (isReconnect) {
+      if (isReconnect || this._restoreOnConnect) {
+        this._restoreOnConnect = false;
         await this.restoreAfterReconnect();
       }
-
-      // Notify listeners
-      this.connectCallbacks.forEach((cb) => cb());
-
-      // Fire auth state change
-      this.authStateChangedCallbacks.forEach((cb) => cb(this._auth));
     } catch (error) {
-      // On reconnect failure, schedule another attempt
-      if (isReconnect) {
-        this._state = 'reconnecting';
-        this.scheduleReconnect();
-        return;
-      }
-
-      // On initial connect failure, clean up transport but keep config for retry
-      this._state = 'disconnected';
-      this._auth = null;
-      this._connectionId = null;
-      this._transportType = null;
-      this.transport?.close();
-      this.transport = null;
-
-      // Writes waiting for this connection fail with it, and their local
-      // changes are rolled back.
-      this.rejectPendingWrites(error as Error);
-      this.handleError(error as Error);
+      this.handleFailedAttempt(error as Error, generation, isReconnect);
       throw error;
     }
+
+    // The connection may have dropped while subscriptions were restored
+    if (this.isSuperseded(generation) || !this.connected) throw new Error('Connection closed');
+
+    // Notify listeners
+    this.connectCallbacks.forEach((cb) => cb());
+
+    // Fire auth state change
+    this.authStateChangedCallbacks.forEach((cb) => cb(this._auth));
+  }
+
+  /** Get what the next auth message should send. */
+  private async getCredentials(): Promise<Credentials> {
+    const version = this._authVersion;
+    const signIn = this._heldSignIn;
+    const token = await resolveToken(signIn ? signIn.tokenSource : this._tokenSource);
+    return { version, token, signIn };
+  }
+
+  /** Send an auth message and wait for the answer. */
+  private async authenticate(token: string): Promise<AuthCompleteResponse> {
+    const requestId = this.messageQueue.nextRequestId();
+    const message: AuthMessage = { o: 'au', t: token, r: requestId };
+    this.send(message);
+    return (await this.messageQueue.registerRequest(requestId)) as AuthCompleteResponse;
+  }
+
+  /** Retry a failed connection attempt in the background, or give up. */
+  private handleFailedAttempt(error: Error, generation: number, isReconnect: boolean): void {
+    // The connection's state now belongs to whatever replaced this attempt
+    if (this.isSuperseded(generation)) return;
+
+    // The transport can't be used any more. Its close event is ignored, as the
+    // failure is handled here.
+    this._transportGeneration++;
+    this.transport?.close();
+    this.transport = null;
+    this.stopPingInterval();
+
+    // Retrying can fix anything but a fixed token that the server refuses. The
+    // first connection also gives up if it's refused for any other reason, or
+    // if nothing is waiting for it.
+    const rejected = isServerRejection(error);
+    const waiting =
+      this.pendingWrites.pendingCount > 0 || this.subscriptionManager.hasAnyCallbacks() || this._heldSignIn !== null;
+    const retry = isReconnect
+      ? !(isTokenInvalid(error) && typeof this._tokenSource !== 'function')
+      : !rejected && waiting;
+
+    if (retry) {
+      this._state = 'reconnecting';
+      if (!isReconnect) {
+        this._restoreOnConnect = true;
+        this.reconnectingCallbacks.forEach((cb) => cb());
+      }
+      this.scheduleReconnect();
+      // Failing to reach the server again isn't news, but a rejection is
+      if (!isReconnect || rejected) this.handleError(error);
+      return;
+    }
+
+    // Give up, but keep config and listeners for the next connect() or signIn()
+    this._state = 'disconnected';
+    this._auth = null;
+    this._connectionId = null;
+    this._transportType = null;
+    this._reconnectAttempt = 0;
+    this._restoreOnConnect = true;
+
+    // Writes waiting for this connection fail with it, and their local
+    // changes are rolled back.
+    this.rejectPendingWrites(error);
+    this.rejectHeldSignIn(error);
+    this.handleError(error);
   }
 
   /**
@@ -667,10 +824,7 @@ export class LarkDatabase {
     this._intentionalDisconnect = true;
 
     // Cancel any pending reconnect
-    if (this._reconnectTimer) {
-      clearTimeout(this._reconnectTimer);
-      this._reconnectTimer = null;
-    }
+    this.cancelScheduledReconnect();
 
     // Send leave message for graceful disconnect
     if ((wasAuthenticated || wasPartiallyConnected) && this.transport) {
@@ -701,21 +855,14 @@ export class LarkDatabase {
    */
   goOffline(): void {
     this._offline = true;
-    if (this._state === 'authenticated' || this._state === 'joined' ||
-        this._state === 'connected' || this._state === 'reconnecting') {
+    if (this._state !== 'disconnected') {
       this._intentionalDisconnect = true;
       // Clear any pending reconnect timer
-      if (this._reconnectTimer) {
-        clearTimeout(this._reconnectTimer);
-        this._reconnectTimer = null;
-      }
-      this.transport?.close();
-      this.transport = null;
+      this.cancelScheduledReconnect();
       this._state = 'disconnected';
       this._connectionPromise = null;
       // Keep cache intact so get()/once() can read from it while offline
-      // Fire connection state change for .info/connected subscribers
-      this.fireConnectionStateChange();
+      this.closeConnection();
     }
   }
 
@@ -733,7 +880,7 @@ export class LarkDatabase {
       this.reconnectingCallbacks.forEach((cb) => cb());
       // Attempt to reconnect immediately (no backoff for intentional goOnline)
       this._reconnectAttempt = 0;
-      this.attemptReconnect();
+      this.startAttempt().catch(() => {});
     }
   }
 
@@ -754,10 +901,12 @@ export class LarkDatabase {
     this._connectionId = null;
     this._transportType = null;
     this._reconnectAttempt = 0;
+    this._restoreOnConnect = false;
     this._connectionPromise = null;
     this.subscriptionManager.clear();
     this.messageQueue.rejectAll(new Error('Connection closed'));
     this.pendingWrites.clear();
+    this.rejectHeldSignIn(new Error('Connection closed'));
 
     // Fire connection state change for .info/connected subscribers
     if (wasAuthenticated) {
@@ -773,23 +922,35 @@ export class LarkDatabase {
    * Used for unexpected disconnect.
    */
   private cleanupForReconnect(): void {
+    this._auth = null;
+    // Keep: _databaseId, _domain, _connectionId, _connectOptions, _transportType
+    // Keep: _tokenSource, _isAnonymous (for re-auth on reconnect)
+    // Keep: subscriptionManager subscriptions and cached data
+    // Keep: pendingWrites
+    // Keep: infoSubscriptions (will fire again when reconnected)
+    this.closeConnection();
+  }
+
+  /** Close the connection, keeping what is restored on the next one. */
+  private closeConnection(): void {
     this.stopPingInterval();
     this.transport?.close();
     this.transport = null;
-    this._auth = null;
-    // Keep: _databaseId, _domain, _connectionId, _connectOptions, _transportType
-    // Keep: _currentToken, _isAnonymous (for re-auth on reconnect)
-    // Keep: subscriptionManager subscriptions (but clear cache)
-    // Keep: pendingWrites
-    // Keep: infoSubscriptions (will fire again when reconnected)
-    this.subscriptionManager.clearCacheOnly();
-    // Pending writes are resent once reconnected, so their promises stay open.
-    this.messageQueue.rejectAll(new Error('Connection closed'), (requestId) =>
-      this.pendingWrites.isPending(requestId)
-    );
+    this.subscriptionManager.handleConnectionLost();
+    this.rejectRequests();
 
     // Fire connection state change for .info/connected subscribers (now disconnected)
     this.fireConnectionStateChange();
+  }
+
+  /**
+   * Fail every request the closed connection can't answer any more. Pending
+   * writes are resent once reconnected, so their promises stay open.
+   */
+  private rejectRequests(): void {
+    this.messageQueue.rejectAll(new Error('Connection closed'), (requestId) =>
+      this.pendingWrites.isPending(requestId)
+    );
   }
 
   // Use real timers for ping so fake timers in tests don't cause infinite loops
@@ -894,6 +1055,9 @@ export class LarkDatabase {
    * Schedule a reconnection attempt with exponential backoff.
    */
   private scheduleReconnect(): void {
+    // A close event and the failed attempt it causes can both ask for a retry
+    if (this._reconnectTimer) return;
+
     this._reconnectAttempt++;
 
     // Calculate delay with exponential backoff and jitter
@@ -906,27 +1070,25 @@ export class LarkDatabase {
 
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
-      this.attemptReconnect();
+      this.startAttempt().catch(() => {});
     }, delay);
   }
 
-  /**
-   * Attempt to reconnect to the database.
-   */
-  private async attemptReconnect(): Promise<void> {
-    if (this._intentionalDisconnect) {
-      return;
+  private cancelScheduledReconnect(): void {
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
     }
+  }
 
-    // Set up connection promise for reconnect - operations can await this
-    this._connectionPromise = this.performConnect(this._databaseId, this._connectOptions, true);
+  /** Whether a failed connection is being retried in the background. */
+  private willRetryConnection(): boolean {
+    return this._state === 'reconnecting';
+  }
 
-    try {
-      await this._connectionPromise;
-    } catch {
-      // performConnect already handles scheduling next attempt on failure
-      this._connectionPromise = null;
-    }
+  /** Whether a newer attempt has replaced this one, or goOffline() or disconnect() ended it. */
+  private isSuperseded(generation: number): boolean {
+    return generation !== this._transportGeneration || this._intentionalDisconnect;
   }
 
   /**
@@ -1000,8 +1162,8 @@ export class LarkDatabase {
       return;
     }
     const ack = this.messageQueue.registerRequest(requestId, Infinity);
-    if (!this._offline) {
-      // A failed connect rejects held writes through rejectPendingWrites().
+    if (!this._offline && this._state !== 'reconnecting') {
+      // A connect that gives up rejects held writes through rejectPendingWrites().
       this.ensureConnected().catch(() => {});
     }
     await ack;
@@ -1197,80 +1359,102 @@ export class LarkDatabase {
   // ============================================
 
   /**
-   * Sign in with a new auth token while connected.
+   * Sign in with a new auth token.
    * Changes the authenticated user without disconnecting.
    *
-   * Note: Some subscriptions may be revoked if the new user doesn't have
-   * permission. Listen for 'permission_denied' errors on your subscriptions.
+   * If the connection is down, the token is used when it comes back, and the
+   * promise settles then.
    *
-   * @param token - The auth token for the new user
-   * @throws Error if not connected (must call connect() first)
+   * Note: Some subscriptions may be revoked if the new user doesn't have
+   * permission. onError() reports each with a 'permission_denied' error.
+   *
+   * @param tokenSource - The auth token for the new user, or a function that
+   *   returns one, which is also used for later reconnects
+   * @throws Error if never connected (must call connect() first), if the token
+   *   is rejected, or if signIn() or signOut() is called again before it's done
    */
-  async signIn(token: string): Promise<void> {
-    if (this._state !== 'authenticated' && this._state !== 'joined') {
+  async signIn(tokenSource: TokenSource): Promise<void> {
+    if (this._state === 'disconnected' && !this._offline && !this._restoreOnConnect) {
       throw new LarkError('not_connected', 'Must be connected first - call connect()');
     }
+    const version = this.beginAuthChange();
 
-    // Send auth with new token
-    const authRequestId = this.messageQueue.nextRequestId();
-    const authMessage: AuthMessage = {
-      o: 'au',
-      t: token,
-      r: authRequestId,
-    };
+    if (this._state === 'authenticated') {
+      const token = await resolveToken(tokenSource);
+      this.checkAuthVersion(version);
 
-    this.send(authMessage);
+      // The connection may have dropped while waiting for the token
+      if (this.connected) {
+        const authResponse = await this.authenticate(token);
+        this.checkAuthVersion(version);
+        this._tokenSource = tokenSource;
+        this.setAuth(authResponse, !token);
+        return;
+      }
+    }
 
-    // Wait for auth complete
-    const authResponse = (await this.messageQueue.registerRequest(authRequestId)) as AuthCompleteResponse;
-
-    // Update auth state
-    this._currentToken = token;
-    this._isAnonymous = false;
-    this._auth = {
-      uid: authResponse.uid || '',
-      provider: 'custom',
-      token: {},
-    };
-
-    // Fire auth state change
-    this.authStateChangedCallbacks.forEach((cb) => cb(this._auth));
+    await new Promise<void>((resolve, reject) => {
+      this._authVersion++;
+      this._heldSignIn = { tokenSource, resolve, reject };
+      // Reconnect if a rejected token had ended the connection
+      if (this._state === 'disconnected' && !this._offline) this.ensureConnected().catch(() => {});
+    });
   }
 
   /**
    * Sign out the current user.
-   * Reverts to anonymous authentication.
+   * Reverts to anonymous authentication. If the connection is down, it comes
+   * back anonymous.
    *
    * Note: Some subscriptions may be revoked if anonymous users don't have
-   * permission. Listen for 'permission_denied' errors on your subscriptions.
+   * permission. onError() reports each with a 'permission_denied' error.
    */
   async signOut(): Promise<void> {
-    if (this._state !== 'authenticated') {
-      return; // Already signed out or not connected
-    }
+    const version = this.beginAuthChange();
+
+    // From here on, a reconnect must not sign the user back in
+    this._tokenSource = '';
+    this._isAnonymous = true;
+    if (this._state !== 'authenticated') return;
 
     // Send unauth message
-    const unauthRequestId = this.messageQueue.nextRequestId();
-    const unauthMessage: UnauthMessage = {
-      o: 'ua',
-      r: unauthRequestId,
-    };
-
-    this.send(unauthMessage);
+    const requestId = this.messageQueue.nextRequestId();
+    const message: UnauthMessage = { o: 'ua', r: requestId };
+    this.send(message);
 
     // Wait for auth complete (server responds with ac even for unauth)
-    const authResponse = (await this.messageQueue.registerRequest(unauthRequestId)) as AuthCompleteResponse;
+    const authResponse = (await this.messageQueue.registerRequest(requestId)) as AuthCompleteResponse;
+    this.checkAuthVersion(version);
+    this.setAuth(authResponse, true);
+  }
 
-    // Update auth state (now anonymous)
-    this._currentToken = '';
-    this._isAnonymous = true;
+  /** Start a signIn() or signOut(), which replaces any that isn't done. */
+  private beginAuthChange(): number {
+    this.rejectHeldSignIn(new LarkError('cancelled', 'Replaced by a later signIn() or signOut()'));
+    return ++this._authVersion;
+  }
+
+  private checkAuthVersion(version: number): void {
+    if (version !== this._authVersion) {
+      throw new LarkError('cancelled', 'Replaced by a later signIn() or signOut()');
+    }
+  }
+
+  private rejectHeldSignIn(error: Error): void {
+    const signIn = this._heldSignIn;
+    if (!signIn) return;
+    this._heldSignIn = null;
+    this._authVersion++;
+    signIn.reject(error);
+  }
+
+  private setAuth(response: AuthCompleteResponse, isAnonymous: boolean): void {
+    this._isAnonymous = isAnonymous;
     this._auth = {
-      uid: authResponse.uid || '',
-      provider: 'anonymous',
+      uid: response.uid || '',
+      provider: isAnonymous ? 'anonymous' : 'custom',
       token: {},
     };
-
-    // Fire auth state change
     this.authStateChangedCallbacks.forEach((cb) => cb(this._auth));
   }
 
@@ -1306,6 +1490,7 @@ export class LarkDatabase {
         console.warn(`Subscription revoked at ${path}: permission_denied`);
         // Clean up local subscription state
         this.subscriptionManager.handleSubscriptionRevoked(path);
+        this.handleError(new LarkError(ErrorCode.PERMISSION_DENIED, `Listener at ${path} was denied`));
         return;
       }
 
@@ -1338,7 +1523,6 @@ export class LarkDatabase {
 
     // Check if we were fully authenticated (ready to operate)
     const wasAuthenticated = this._state === 'authenticated';
-    const wasReconnecting = this._state === 'reconnecting';
     // Also consider partial connection states (connected, joined) as needing callbacks
     const wasPartiallyConnected = this._state === 'connected' || this._state === 'joined';
 
@@ -1347,35 +1531,20 @@ export class LarkDatabase {
     // may fire later - just clean up any remaining state)
     if (this._intentionalDisconnect) {
       this.cleanupFull();
-      if (wasAuthenticated || wasPartiallyConnected) {
-        this.disconnectCallbacks.forEach((cb) => cb());
-      }
-      return;
-    }
-
-    // Only attempt to reconnect if we have the necessary state
-    // (databaseId and connectOptions from a previous successful connection)
-    const canReconnect = this._databaseId && this._connectOptions;
-
-    // Unexpected disconnect - attempt to reconnect if we can
-    if ((wasAuthenticated || wasPartiallyConnected || wasReconnecting) && canReconnect) {
+    } else if (wasAuthenticated) {
       this._state = 'reconnecting';
       this.cleanupForReconnect();
-
-      // Notify listeners that we're reconnecting
       this.reconnectingCallbacks.forEach((cb) => cb());
-      if (wasAuthenticated || wasPartiallyConnected) {
-        this.disconnectCallbacks.forEach((cb) => cb());
-      }
-
-      // Schedule reconnection
       this.scheduleReconnect();
     } else {
-      // Can't reconnect - do full cleanup
-      this.cleanupFull();
-      if (wasAuthenticated || wasPartiallyConnected) {
-        this.disconnectCallbacks.forEach((cb) => cb());
-      }
+      // An attempt is under way. Failing its request makes performConnect
+      // decide whether to retry.
+      this.transport = null;
+      this.rejectRequests();
+    }
+
+    if (wasAuthenticated || wasPartiallyConnected) {
+      this.disconnectCallbacks.forEach((cb) => cb());
     }
   }
 
@@ -1632,9 +1801,10 @@ export class LarkDatabase {
       return new DataSnapshot(value, path, this);
     }
 
-    // Try cache first (only for non-query requests)
+    // Try cache first (only for non-query requests). Once reconnected, the cache
+    // can be out of date until the listener's new snapshot arrives.
     if (!query) {
-      const cached = this.subscriptionManager.getCachedValue(normalizedPath);
+      const cached = this.subscriptionManager.getCachedValue(normalizedPath, this.connected);
       if (cached.found) {
         return new DataSnapshot(cached.value, path, this);
       }
@@ -1692,9 +1862,17 @@ export class LarkDatabase {
    * Includes tag for non-default queries to enable proper event routing.
    */
   private async sendSubscribeMessage(path: string, queryParams?: QueryParams, tag?: number): Promise<void> {
-    // While offline, goOnline() subscribes every view when it reconnects.
-    if (this._offline) return;
-    if (this._state !== 'authenticated') await this.ensureConnected();
+    // While offline or between attempts, every view is subscribed on reconnect.
+    if (this._offline || this._state === 'reconnecting') return;
+    if (this._state !== 'authenticated') {
+      try {
+        await this.ensureConnected();
+      } catch (error) {
+        // The next connection subscribes every view
+        if (this._offline || this.willRetryConnection()) return;
+        throw error;
+      }
+    }
     const requestId = this.messageQueue.nextRequestId();
     const message: ClientMessage = {
       o: 'sb',
@@ -1713,7 +1891,7 @@ export class LarkDatabase {
    */
   private async sendUnsubscribeMessage(path: string, queryParams?: QueryParams, tag?: number): Promise<void> {
     // The server dropped every subscription when the connection closed.
-    if (this._offline) return;
+    if (this._offline || this._state === 'reconnecting') return;
     if (this._state !== 'authenticated') await this.ensureConnected();
     const requestId = this.messageQueue.nextRequestId();
     const message: ClientMessage = {

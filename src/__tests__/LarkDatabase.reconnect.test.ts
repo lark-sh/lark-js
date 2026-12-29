@@ -124,7 +124,8 @@ describe('LarkDatabase Reconnection', () => {
     // Send auth complete
     transportCallbacks.onMessage?.(JSON.stringify({ ac: authMsg.r, au: 'user-123' }));
 
-    await vi.runAllTimersAsync();
+    // Not runAllTimers: a listener the mock never acks is retried without end
+    await vi.advanceTimersByTimeAsync(100);
   }
 
   // Helper to complete disconnect (handles leave message ack)
@@ -516,7 +517,7 @@ describe('LarkDatabase Reconnection', () => {
       expect(resubscribeMessage).toBeDefined();
     });
 
-    it('cache is cleared on reconnect', async () => {
+    it('cached data is kept while reconnecting', async () => {
       await connectDb();
 
       // Subscribe and receive data
@@ -545,8 +546,8 @@ describe('LarkDatabase Reconnection', () => {
       // Trigger reconnect
       transportCallbacks.onClose?.(1006, 'Connection lost');
 
-      // Cache should be cleared (fresh data will come from server)
-      // We can't directly check cache, but behavior is tested
+      const snap = await db.ref('/users').once('value');
+      expect(snap.val()).toEqual({ alice: { name: 'Alice' } });
     });
   });
 
@@ -618,9 +619,11 @@ describe('LarkDatabase Reconnection', () => {
       // Start connecting but don't complete
       const connectPromise = db.connect();
 
-      // Allow promises to settle
+      // Allow promises to settle, so the join is sent
       await Promise.resolve();
       await Promise.resolve();
+      await Promise.resolve();
+      expect(mockTransportInstance.send).toHaveBeenCalledTimes(1);
 
       // Close before join complete
       transportCallbacks.onClose?.(1006, 'Connection lost');

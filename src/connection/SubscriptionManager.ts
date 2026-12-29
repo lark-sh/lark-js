@@ -11,13 +11,53 @@
  */
 
 import type { DataSnapshot } from '../DataSnapshot';
-import { EventType } from '../protocol/constants';
+import { LarkError } from '../LarkError';
+import { ErrorCode, EventType } from '../protocol/constants';
 import { EventMessage, PutEventMessage, PatchEventMessage, QueryParams } from '../protocol/messages';
-import { getValueAtPath, joinPath, normalizePath } from '../utils/path';
+import { getParentPath, getValueAtPath, isAtOrBelow, joinPath, normalizePath, pathWithin, sortedUpdates } from '../utils/path';
 import { getSortValue } from '../utils/sort';
-import { View, SnapshotCallback } from './View';
+import { View, SnapshotCallback, type PendingWriteEntry } from './View';
 
 export { SnapshotCallback } from './View';
+
+// Delays between tries to restore a listener the server couldn't resubscribe
+const RESUBSCRIBE_BASE_DELAY_MS = 1000;
+const RESUBSCRIBE_MAX_DELAY_MS = 30000;
+
+/**
+ * What a write at `writePath` does to a View at `viewPath`, or null if it
+ * doesn't affect it.
+ */
+function projectWrite(
+  viewPath: string,
+  writePath: string,
+  value: unknown,
+  operation: 'set' | 'update' | 'delete'
+): Omit<PendingWriteEntry, 'requestId'> | null {
+  if (isAtOrBelow(writePath, viewPath)) {
+    return { relativePath: pathWithin(writePath, viewPath), value, operation };
+  }
+  if (!isAtOrBelow(viewPath, writePath)) return null;
+
+  // The View is below the write
+  if (operation !== 'update') {
+    const viewValue = getValueAtPath(value, pathWithin(viewPath, writePath)) ?? null;
+    return { relativePath: '/', value: viewValue, operation };
+  }
+
+  // Each key replaces the value at its own path, so keep those that overlap
+  // with the View. '/' is a key for the whole View.
+  const updates: Record<string, unknown> = {};
+  for (const [key, child] of sortedUpdates(value)) {
+    const childPath = joinPath(writePath, key);
+    if (isAtOrBelow(viewPath, childPath)) {
+      updates['/'] = getValueAtPath(child, pathWithin(viewPath, childPath)) ?? null;
+    } else if (isAtOrBelow(childPath, viewPath)) {
+      updates[pathWithin(childPath, viewPath)] = child;
+    }
+  }
+  return Object.keys(updates).length > 0 ? { relativePath: '/', value: updates, operation } : null;
+}
 
 export class SubscriptionManager {
   // viewKey (path:queryIdentifier) -> View
@@ -49,6 +89,15 @@ export class SubscriptionManager {
     | ((path: string, value: unknown, volatile: boolean, serverTimestamp?: number, orderedKeys?: string[]) => DataSnapshot)
     | null = null;
 
+  // Callback to report that the server denied a listener
+  private onDenied: ((error: LarkError) => void) | null = null;
+
+  // Timer for trying failed resubscribes again
+  private resubscribeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Timer for showing the server's values again after volatile writes
+  private volatileTimer: ReturnType<typeof setTimeout> | null = null;
+
   /**
    * Initialize the manager with server communication callbacks.
    */
@@ -56,10 +105,12 @@ export class SubscriptionManager {
     sendSubscribe: (path: string, queryParams?: QueryParams, tag?: number) => Promise<void>;
     sendUnsubscribe: (path: string, queryParams?: QueryParams, tag?: number) => Promise<void>;
     createSnapshot: (path: string, value: unknown, volatile: boolean, serverTimestamp?: number, orderedKeys?: string[]) => DataSnapshot;
+    onDenied?: (error: LarkError) => void;
   }): void {
     this.sendSubscribe = options.sendSubscribe;
     this.sendUnsubscribe = options.sendUnsubscribe;
     this.createSnapshot = options.createSnapshot;
+    this.onDenied = options.onDenied ?? null;
   }
 
   /**
@@ -121,6 +172,8 @@ export class SubscriptionManager {
         this.tagToViewKey.set(tag, viewKey);
         this.viewKeyToTag.set(viewKey, tag);
       }
+
+      this.copyFromAncestor(view);
     } else {
       // Check if queryParams changed - update View to match latest subscription
       // (This should rarely happen since same queryId means same query)
@@ -139,28 +192,44 @@ export class SubscriptionManager {
 
     // If this is a new view or queryParams changed, send subscribe to server
     // (We no longer send event types - server sends all data changes, client filters locally)
-    // BUT only if there's no ancestor with a complete view (loadsAllData) that covers this path
     if (isNewView || queryParamsChanged) {
-      // Check if an ancestor has a complete view that can provide data for this path
-      // If so, we don't need our own server subscription
-      const hasAncestorComplete = this.hasAncestorCompleteView(normalizedPath);
-
-      if (!hasAncestorComplete) {
-        // Fire and forget - we don't wait for the server
-        // Include tag for non-default queries
-        this.sendSubscribe?.(normalizedPath, view.queryParams ?? undefined, tag).catch((err) => {
-          console.error('Failed to subscribe:', err);
-        });
-      }
+      // Fire and forget - we don't wait for the server
+      // Include tag for non-default queries
+      this.sendSubscribe?.(normalizedPath, view.queryParams ?? undefined, tag).catch((err) => {
+        console.error('Failed to subscribe:', err);
+        this.reportIfDenied(normalizedPath, err);
+      });
     }
 
-    // If the View already has cached data, fire initial events to the new callback
+    // If the View already has data, fire initial events to the new callback
     // This ensures new subscribers get current state even if View already existed
-    if (!isNewView && view.hasReceivedInitialSnapshot) {
+    if (view.hasReceivedInitialSnapshot) {
       this.fireInitialEventsToCallback(view, eventType, callback);
     }
 
     return wrappedUnsubscribe;
+  }
+
+  /**
+   * Give a new View the data a listener above it has already loaded, so it has
+   * a value at once, even offline. Its own snapshot replaces the data.
+   */
+  private copyFromAncestor(view: View): void {
+    const ancestor = this.findCompleteAncestorView(view.path);
+    if (!ancestor) return;
+
+    view.setServerCache(getValueAtPath(ancestor.getServerCache(), pathWithin(view.path, ancestor.path)) ?? null);
+    view.markAwaitingSnapshot();
+    const volatile = ancestor
+      .getVolatileWrites()
+      .map((write): PendingWriteEntry => ({ ...write, requestId: '', operation: 'set' }));
+    for (const write of [...ancestor.getPendingWriteData(), ...volatile]) {
+      const writePath = joinPath(ancestor.path, write.relativePath);
+      const projected = projectWrite(view.path, writePath, write.value, write.operation);
+      if (projected) {
+        view.addPendingWriteData(write.requestId, projected.relativePath, projected.value, projected.operation);
+      }
+    }
   }
 
   /**
@@ -658,6 +727,9 @@ export class SubscriptionManager {
    * Clear all subscriptions (e.g., on disconnect).
    */
   clear(): void {
+    this.cancelResubscribe();
+    if (this.volatileTimer) clearTimeout(this.volatileTimer);
+    this.volatileTimer = null;
     for (const view of this.views.values()) {
       view.clear();
     }
@@ -724,44 +796,27 @@ export class SubscriptionManager {
   }
 
   /**
-   * Check if any ancestor path has a "complete" View (one that loadsAllData).
-   * A complete View has no limits and no range filters, so it contains all data
-   * for its subtree. Child subscriptions can use the ancestor's data instead
-   * of creating their own server subscription.
+   * Find the closest View above a path that has loaded all its data. A View with
+   * limits or range filters doesn't hold everything below it.
    */
-  hasAncestorCompleteView(path: string): boolean {
-    const normalized = normalizePath(path);
-    const segments = normalized.split('/').filter((s) => s.length > 0);
-
-    // Walk up the path tree checking ancestors
-    for (let i = segments.length - 1; i >= 0; i--) {
-      const ancestorPath = i === 0 ? '/' : '/' + segments.slice(0, i).join('/');
-      const views = this.getViewsAtPath(ancestorPath);
-      for (const view of views) {
-        if (view.hasCallbacks() && view.loadsAllData() && view.hasReceivedInitialSnapshot) {
-          return true;
-        }
+  private findCompleteAncestorView(path: string): View | null {
+    let current = path;
+    while (current !== '/') {
+      current = getParentPath(current);
+      for (const view of this.getViewsAtPath(current)) {
+        if (view.hasCallbacks() && view.loadsAllData() && view.hasReceivedInitialSnapshot) return view;
       }
     }
-
-    // Check root separately if not already checked
-    if (normalized !== '/') {
-      const rootViews = this.getViewsAtPath('/');
-      for (const view of rootViews) {
-        if (view.hasCallbacks() && view.loadsAllData() && view.hasReceivedInitialSnapshot) {
-          return true;
-        }
-      }
-    }
-
-    return false;
+    return null;
   }
 
   /**
    * Get a cached value if the path is covered by an active subscription.
    * Returns the value from the first View that has it (typically the default/unfiltered one).
+   *
+   * @param upToDate - Skip Views that are still waiting for a snapshot
    */
-  getCachedValue(path: string): { value: unknown; found: boolean } {
+  getCachedValue(path: string, upToDate = false): { value: unknown; found: boolean } {
     const normalized = normalizePath(path);
 
     // First check if the path is covered by a subscription
@@ -773,6 +828,7 @@ export class SubscriptionManager {
     // Check exact match first - try all Views at this path
     const exactViews = this.getViewsAtPath(normalized);
     for (const view of exactViews) {
+      if (upToDate && view.awaitingSnapshot) continue;
       const result = view.getCacheValue(normalized);
       if (result.found) {
         return result;
@@ -786,6 +842,7 @@ export class SubscriptionManager {
       const ancestorViews = this.getViewsAtPath(ancestorPath);
       for (const view of ancestorViews) {
         // Any subscription with data (initial snapshot or pending writes) can provide cached values
+        if (upToDate && view.awaitingSnapshot) continue;
         if (view.hasCallbacks() && (view.hasReceivedInitialSnapshot || view.hasPendingWrites())) {
           const result = view.getCacheValue(normalized);
           if (result.found) {
@@ -800,6 +857,7 @@ export class SubscriptionManager {
       const rootViews = this.getViewsAtPath('/');
       for (const view of rootViews) {
         // Any subscription with data (initial snapshot or pending writes) can provide cached values
+        if (upToDate && view.awaitingSnapshot) continue;
         if (view.hasCallbacks() && (view.hasReceivedInitialSnapshot || view.hasPendingWrites())) {
           const result = view.getCacheValue(normalized);
           if (result.found) {
@@ -821,13 +879,19 @@ export class SubscriptionManager {
   }
 
   /**
-   * Clear only the cache, preserving subscription registrations.
-   * Used when preparing for reconnect - we keep subscriptions but will get fresh data.
+   * Note that the connection closed. Every View keeps its data, so reads and
+   * writes work as before, until a new snapshot arrives after reconnecting.
    */
-  clearCacheOnly(): void {
+  handleConnectionLost(): void {
+    this.cancelResubscribe();
     for (const view of this.views.values()) {
-      view.clearServerCache();
+      view.markAwaitingSnapshot();
     }
+  }
+
+  /** Whether any listener is registered. */
+  hasAnyCallbacks(): boolean {
+    return Array.from(this.views.values()).some((view) => view.hasCallbacks());
   }
 
   /**
@@ -835,15 +899,53 @@ export class SubscriptionManager {
    * Used after reconnecting to restore subscriptions on the server.
    */
   async resubscribeAll(): Promise<void> {
-    for (const view of this.views.values()) {
-      if (view.hasCallbacks()) {
+    this.cancelResubscribe();
+    await this.resubscribe(Array.from(this.views.keys()), RESUBSCRIBE_BASE_DELAY_MS);
+  }
+
+  /** Subscribe Views again, and retry those that fail after `retryDelay`. */
+  private async resubscribe(viewKeys: string[], retryDelay: number): Promise<void> {
+    const failed: string[] = [];
+    await Promise.all(
+      viewKeys.map(async (viewKey) => {
+        const view = this.views.get(viewKey);
+        if (!view?.hasCallbacks()) return;
         try {
-          await this.sendSubscribe?.(view.path, view.queryParams ?? undefined);
+          // The tag routes events to this View. Without it, a query's events
+          // would go to the default View at the same path.
+          await this.sendSubscribe?.(view.path, view.queryParams ?? undefined, this.viewKeyToTag.get(viewKey));
         } catch (err) {
           console.error(`Failed to resubscribe to ${view.path}:`, err);
-          // Continue with other subscriptions even if one fails
+          // If the connection closed, the next one subscribes every View
+          if (!(err instanceof LarkError) || err.code === ErrorCode.NOT_CONNECTED) return;
+          // The View may have been removed, or replaced by one that subscribed itself
+          if (this.views.get(viewKey) !== view) return;
+          if (err.code === ErrorCode.PERMISSION_DENIED) {
+            // Access was lost while disconnected, so stop serving the old data.
+            view.clearServerCache();
+            this.reportIfDenied(view.path, err);
+          } else {
+            failed.push(viewKey);
+          }
         }
-      }
+      })
+    );
+
+    if (failed.length === 0) return;
+    this.resubscribeTimer = setTimeout(() => {
+      this.resubscribeTimer = null;
+      this.resubscribe(failed, Math.min(retryDelay * 2, RESUBSCRIBE_MAX_DELAY_MS));
+    }, retryDelay);
+  }
+
+  private cancelResubscribe(): void {
+    if (this.resubscribeTimer) clearTimeout(this.resubscribeTimer);
+    this.resubscribeTimer = null;
+  }
+
+  private reportIfDenied(path: string, error: unknown): void {
+    if (error instanceof LarkError && error.code === ErrorCode.PERMISSION_DENIED) {
+      this.onDenied?.(new LarkError(ErrorCode.PERMISSION_DENIED, `Listener at ${path} was denied`));
     }
   }
 
@@ -935,9 +1037,8 @@ export class SubscriptionManager {
 
     // For non-volatile writes, capture previous display cache state for deduplication.
     // Volatile writes skip deduplication entirely because:
-    // 1. Server does NOT echo our volatile writes back (fire-and-forget)
-    // 2. Incoming volatile events are from OTHER clients and should always fire
-    // 3. Skipping serialization reduces overhead on the hot path (30+ Hz updates)
+    // 1. Incoming volatile events should always fire
+    // 2. Skipping serialization reduces overhead on the hot path (30+ Hz updates)
     let previousCacheJson: string | null = null;
     let previousDisplayCache: Record<string, unknown> | null = null;
     if (!isVolatile) {
@@ -954,6 +1055,7 @@ export class SubscriptionManager {
 
     // Apply all updates to SERVER cache (display cache is computed automatically)
     for (const { relativePath, value } of updates) {
+      view.answerVolatileWrites(relativePath);
       if (relativePath === '/') {
         // Full snapshot replacement
         view.setServerCache(value);
@@ -973,6 +1075,8 @@ export class SubscriptionManager {
         }
       }
     }
+
+    this.scheduleVolatileDrop();
 
     // Capture current state (from display cache, which includes pending writes)
     const currentOrder = view.orderedChildren;
@@ -1178,7 +1282,7 @@ export class SubscriptionManager {
       const previousChildSet = new Set(previousOrder);
 
       // Remove the pending write
-      view.removePendingWrite(requestId);
+      view.ackPendingWrite(requestId);
 
       // Check if display cache changed (server data differs from optimistic)
       const currentCacheJson = this.serializeCacheForComparison(view.getDisplayCache());
@@ -1288,49 +1392,72 @@ export class SubscriptionManager {
     const affectedViews: View[] = [];
 
     for (const view of this.views.values()) {
-      if (view.isWritePending(requestId)) {
-        // Capture previous display state
-        const previousDisplayCache = view.getDisplayCache() as Record<string, unknown> | null;
-        const previousCacheJson = this.serializeCacheForComparison(previousDisplayCache);
-        const previousOrder = view.orderedChildren;
-        const previousChildSet = new Set(previousOrder);
+      if (!view.isWritePending(requestId)) continue;
+      // The display cache updates automatically
+      if (this.changeLocally(view, () => view.removePendingWrite(requestId), false)) affectedViews.push(view);
+    }
 
-        // Remove the pending write - displayCache automatically updates
-        view.removePendingWrite(requestId);
+    return affectedViews;
+  }
 
-        // Capture new state
-        const currentCacheJson = this.serializeCacheForComparison(view.getDisplayCache());
+  /**
+   * Make a change to a View's local writes, and fire events if it changed what
+   * the View shows. Returns whether it did.
+   */
+  private changeLocally(view: View, change: () => void, isVolatile: boolean): boolean {
+    const previousDisplayCache = view.getDisplayCache() as Record<string, unknown> | null;
+    const previousCacheJson = this.serializeCacheForComparison(previousDisplayCache);
+    const previousOrder = view.orderedChildren;
 
-        // If display cache changed, fire callbacks
-        if (previousCacheJson !== currentCacheJson) {
-          affectedViews.push(view);
+    change();
 
-          const currentOrder = view.orderedChildren;
-          const currentChildSet = new Set(currentOrder);
+    const displayCache = view.getDisplayCache();
+    if (previousCacheJson === this.serializeCacheForComparison(displayCache)) return false;
 
-          // Fire value callbacks
-          const valueSubs = view.getCallbacks('value');
-          if (valueSubs.length > 0) {
-            const fullValue = view.getDisplayCache();
-            const snapshot = this.createSnapshot?.(view.path, fullValue, false, undefined, view.orderedChildren);
-            if (snapshot) {
-              for (const entry of valueSubs) {
-                try {
-                  entry.callback(snapshot, undefined);
-                } catch (err) {
-                  console.error('Error in value subscription callback:', err);
-                }
-              }
-            }
-          }
-
-          // Fire child_* events
-          this.fireChildEvents(view, previousOrder, previousChildSet, currentOrder, currentChildSet, '/', false, undefined, previousDisplayCache);
+    // Fire value callbacks
+    const valueSubs = view.getCallbacks('value');
+    const snapshot =
+      valueSubs.length > 0
+        ? this.createSnapshot?.(view.path, displayCache, isVolatile, undefined, view.orderedChildren)
+        : undefined;
+    if (snapshot) {
+      for (const entry of valueSubs) {
+        try {
+          entry.callback(snapshot, undefined);
+        } catch (err) {
+          console.error('Error in value subscription callback:', err);
         }
       }
     }
 
-    return affectedViews;
+    // Fire child_* events
+    const currentOrder = view.orderedChildren;
+    this.fireChildEvents(
+      view,
+      previousOrder,
+      new Set(previousOrder),
+      currentOrder,
+      new Set(currentOrder),
+      '/',
+      isVolatile,
+      undefined,
+      previousDisplayCache
+    );
+    return true;
+  }
+
+  /** Once volatile writes were held long enough, show what the server sent meanwhile. */
+  private scheduleVolatileDrop(): void {
+    if (this.volatileTimer) return;
+    const left = Array.from(this.views.values(), (view) => view.volatileHoldLeft).filter((ms) => ms !== null);
+    if (left.length === 0) return;
+    this.volatileTimer = setTimeout(() => {
+      this.volatileTimer = null;
+      for (const view of Array.from(this.views.values())) {
+        this.changeLocally(view, () => view.dropAnsweredVolatileWrites(), true);
+      }
+      this.scheduleVolatileDrop();
+    }, Math.min(...left));
   }
 
   // ============================================
@@ -1363,37 +1490,9 @@ export class SubscriptionManager {
     const updatedViews: View[] = [];
 
     for (const view of affectedViews) {
-      // Calculate relative path and potentially extract value for this View
-      let relativePath: string;
-      let effectiveValue: unknown = value;
-
-      if (normalized === view.path) {
-        // Exact match - write is directly at View's path
-        relativePath = '/';
-      } else if (view.path === '/') {
-        // View is at root, write is somewhere inside
-        relativePath = normalized;
-      } else if (normalized.startsWith(view.path + '/')) {
-        // Write is INSIDE View's path (write is a descendant)
-        relativePath = normalized.slice(view.path.length);
-      } else if (view.path.startsWith(normalized + '/')) {
-        // View is INSIDE write path (View is a descendant of write)
-        // e.g., writing { a: 1, b: 2 } to /foo, View is at /foo/a
-        // We need to extract the value at the path difference
-        const pathDiff = view.path.slice(normalized.length); // e.g., '/a'
-        effectiveValue = getValueAtPath(value, pathDiff);
-
-        // For UPDATE operations, only affect this View if the update actually
-        // contains data for this path. Otherwise skip it.
-        if (operation === 'update' && effectiveValue === undefined) {
-          continue;
-        }
-
-        relativePath = '/';
-      } else {
-        // This shouldn't happen given findViewsForWritePath logic
-        continue;
-      }
+      const projected = projectWrite(view.path, normalized, value, operation);
+      if (!projected) continue;
+      const { relativePath } = projected;
 
       // Capture previous display state for change detection
       const previousDisplayCache = view.getDisplayCache() as Record<string, unknown> | null;
@@ -1402,7 +1501,7 @@ export class SubscriptionManager {
       const previousCacheJson = this.serializeCacheForComparison(previousDisplayCache);
 
       // Add the pending write - this automatically updates the display cache
-      view.addPendingWriteData(requestId, relativePath, effectiveValue, operation);
+      view.addPendingWriteData(requestId, relativePath, projected.value, operation);
 
       // Capture new state
       const currentOrder = view.orderedChildren;

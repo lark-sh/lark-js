@@ -391,7 +391,9 @@ describe('SubscriptionManager multi-view support', () => {
       expect(sendSubscribe).toHaveBeenCalledTimes(2);
 
       // Both should use the same path (no event types in new protocol)
-      expect(sendSubscribe).toHaveBeenCalledWith('/users', expect.any(Object));
+      // and each keeps its own tag, which routes its events
+      expect(sendSubscribe).toHaveBeenCalledWith('/users', expect.any(Object), 1);
+      expect(sendSubscribe).toHaveBeenCalledWith('/users', expect.any(Object), 2);
     });
   });
 

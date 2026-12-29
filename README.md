@@ -72,7 +72,7 @@ db.state;         // 'disconnected' | 'connecting' | 'connected' | 'joined' | 'a
 db.onConnect(() => console.log('Connected'));
 db.onDisconnect(() => console.log('Disconnected'));
 db.onReconnecting(() => console.log('Reconnecting'));
-db.onError((err) => console.error(err)); // includes a failed connection
+db.onError((err) => console.error(err)); // includes a failed connection or a denied listener
 
 // Go offline and back (see Offline below)
 db.goOffline();
@@ -82,18 +82,35 @@ db.goOnline();
 await db.disconnect();
 ```
 
-If the connection drops, the client reconnects with backoff, restores your listeners, and resends writes the server hasn't acknowledged.
+If the connection drops, the client reconnects with backoff, restores your listeners, and resends writes the server hasn't acknowledged. Your listeners' data stays available in the meantime.
+
+If the first connection can't reach the server, `connect()` rejects. When there are listeners or writes waiting, the client keeps them and keeps trying in the background. If the server rejects the first connection (a bad token, for example), waiting writes are rejected and undone.
+
+If the server rejects a fixed token during a reconnect, retrying can't help, so the client stops, waiting writes are rejected and undone, and `onError` fires. Your listeners stay registered: call `db.signIn()` with a good token to reconnect. A token function is called again on each retry instead.
 
 ### Connection Options
 
 ```typescript
 const db = new LarkDatabase('project/database', {
-  token: 'jwt-token',      // Sign in with a JWT (or anonymous: true)
+  token: 'jwt-token',      // Sign in with a JWT, or a function that returns one (or anonymous: true)
   domain: 'example.com',   // Your server's domain (default: larkdb.net)
   secure: true,            // wss://. Default: the page's protocol in a browser, else true
   transport: 'websocket',  // See Transport Options
 });
 ```
+
+If your tokens expire, pass a function. It's called on every connect and reconnect. With Firebase Auth, for example:
+
+```typescript
+const db = new LarkDatabase('project/database', {
+  token: async () => {
+    await auth.authStateReady(); // currentUser is null until Firebase restores the session
+    return (await auth.currentUser?.getIdToken()) ?? null; // null connects anonymously
+  },
+});
+```
+
+A function that throws, or takes longer than 30 seconds, is tried again. `db.signIn()` accepts a function too.
 
 The client connects to `{project}.{domain}`. For a server you run yourself, set `domain` to the domain the server is configured with. For a local server, include the port and turn off `secure`, e.g. `{ domain: 'lark.localhost:8080', secure: false }`.
 
@@ -223,6 +240,10 @@ db.onAuthStateChanged((auth) => {
   }
 });
 ```
+
+If the connection is down, `signIn()` takes effect when it comes back, and its promise settles then. After `signOut()`, the connection comes back anonymous. If you call either again before `signIn()` is done, the last call wins and the earlier `signIn()` rejects with `cancelled`.
+
+If the new user can't read a listener's path, `onError` gets a `permission_denied` error.
 
 ### Using the Database Right Away
 

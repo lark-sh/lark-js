@@ -28,6 +28,7 @@
 export { LarkDatabase, ServerValue } from './LarkDatabase';
 export type {
   ConnectOptions,
+  TokenSource,
   AuthInfo,
   TransactionOp,
   TransactionSetOp,
