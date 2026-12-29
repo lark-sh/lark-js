@@ -184,12 +184,12 @@ export class MessageQueue {
 
   /**
    * Reject all pending requests (e.g., on disconnect), except those `keep`
-   * returns true for.
+   * returns true for. Those wait for the next connection, without a time limit.
    */
   rejectAll(error: Error, keep?: (requestId: string) => boolean): void {
     for (const [requestId, pending] of this.pending) {
-      if (keep?.(requestId)) continue;
       clearTimeout(pending.timeout);
+      if (keep?.(requestId)) continue;
       pending.reject(error);
       this.pending.delete(requestId);
     }

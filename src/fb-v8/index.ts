@@ -37,6 +37,7 @@ import {
   OnDisconnect,
   LarkError,
   ConnectOptions,
+  TokenSource,
   AuthInfo,
   TransactionOp,
   TransactionSetOp,
@@ -693,7 +694,7 @@ export class LarkDatabase {
   // Authentication Management (delegated)
   // ============================================
 
-  async signIn(token: string): Promise<void> {
+  async signIn(token: TokenSource): Promise<void> {
     return this._modernDb.signIn(token);
   }
 
@@ -715,6 +716,7 @@ export {
 
 export type {
   ConnectOptions,
+  TokenSource,
   AuthInfo,
   TransactionOp,
   TransactionSetOp,
