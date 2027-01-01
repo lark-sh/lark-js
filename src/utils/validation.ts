@@ -7,6 +7,7 @@
  *   Note: . is allowed as first character for special keys (.priority, .value, .sv)
  * - String values: Max 10 MB, no control character restriction
  * - Numbers: finite only, JSON has no NaN or Infinity
+ * - undefined: not allowed, JSON drops it or turns it into null
  */
 
 import { LarkError } from '../LarkError';
@@ -131,6 +132,7 @@ export function validatePath(path: string, context?: string): void {
  * Validate a value recursively.
  * - String values: max 10 MB (no control character restriction)
  * - Numbers must be finite: JSON turns NaN and Infinity into null, which would delete the data
+ * - undefined is rejected: JSON drops it, and the server deletes on a set without a value
  * - Object keys are validated as keys
  * - .value can only coexist with .priority
  *
@@ -140,7 +142,14 @@ export function validateValue(value: unknown, context?: string, path: string = '
   const prefix = context ? `${context}: ` : '';
   const location = path ? ` at "${path}"` : '';
 
-  if (value === null || value === undefined) {
+  if (value === undefined) {
+    throw new LarkError(
+      ErrorCode.INVALID_DATA,
+      `${prefix}value${location} is undefined (leave the field out, or use null to delete it)`
+    );
+  }
+
+  if (value === null) {
     return;
   }
 
@@ -171,9 +180,8 @@ export function validateValue(value: unknown, context?: string, path: string = '
   }
 
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      validateValue(value[i], context, path ? `${path}/${i}` : String(i));
-    }
+    // forEach skips the holes in a sparse array, which are allowed: they are stored as gaps
+    value.forEach((item, i) => validateValue(item, context, path ? `${path}/${i}` : String(i)));
     return;
   }
 

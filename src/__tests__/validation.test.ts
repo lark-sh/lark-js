@@ -143,6 +143,24 @@ describe('validateValue', () => {
     });
   });
 
+  describe('undefined', () => {
+    it('rejects undefined, which JSON would drop or turn into null', () => {
+      for (const value of [undefined, { a: undefined }, [1, undefined], { '.value': 1, '.priority': undefined }]) {
+        expect(() => validateValue(value)).toThrow(LarkError);
+      }
+    });
+
+    it('includes the path in the error message', () => {
+      expect(() => validateValue({ user: { name: undefined } }, 'set')).toThrow('set: value at "user/name" is undefined');
+    });
+
+    it('accepts null and sparse arrays', () => {
+      const sparse: unknown[] = [];
+      sparse[2] = true;
+      expect(() => validateValue({ a: null, sparse })).not.toThrow();
+    });
+  });
+
   describe('nested values', () => {
     it('validates strings in nested objects', () => {
       expect(() => validateValue({

@@ -139,8 +139,8 @@ describe('validateWriteData', () => {
       expect(() => validateWriteData({})).not.toThrow();
     });
 
-    it('handles undefined', () => {
-      expect(() => validateWriteData(undefined)).not.toThrow();
+    it('rejects undefined', () => {
+      expect(() => validateWriteData(undefined)).toThrow(LarkError);
     });
   });
 });

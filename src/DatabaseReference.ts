@@ -438,8 +438,8 @@ export class DatabaseReference {
       validateWriteData(priority, 'setWithPriority (priority)');
     }
 
-    // Setting null/undefined with priority - just set the value (priority is lost)
-    if (value === null || value === undefined) {
+    // Setting null with priority - just set the value (priority is lost)
+    if (value === null) {
       await this._db._sendSet(this._path, value);
       return;
     }
