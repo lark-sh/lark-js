@@ -47,6 +47,6 @@
   },
   "dependencies": {
     "canonicalize": "^2.1.0",
-    "ws": "^8.22.1"
+    "ws": "^8.23.4"
   }
 }
