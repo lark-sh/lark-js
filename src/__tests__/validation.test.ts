@@ -120,6 +120,29 @@ describe('validateValue', () => {
     });
   });
 
+  describe('numbers', () => {
+    it('accepts finite numbers', () => {
+      for (const value of [0, -0, -1.5, Number.MAX_VALUE, Number.MIN_VALUE]) {
+        expect(() => validateValue(value)).not.toThrow();
+      }
+    });
+
+    it('rejects NaN and Infinity, which JSON would turn into null', () => {
+      for (const value of [NaN, Infinity, -Infinity]) {
+        expect(() => validateValue(value)).toThrow(LarkError);
+        expect(() => validateValue([1, value])).toThrow(LarkError);
+        expect(() => validateValue({ '.value': 1, '.priority': value })).toThrow(LarkError);
+        expect(() => validateValue({ '.sv': { increment: value } })).toThrow(LarkError);
+      }
+    });
+
+    it('includes the path in the error message', () => {
+      expect(() => validateValue({ user: { score: NaN } }, 'update')).toThrow(
+        'update: invalid number at "user/score": NaN'
+      );
+    });
+  });
+
   describe('nested values', () => {
     it('validates strings in nested objects', () => {
       expect(() => validateValue({

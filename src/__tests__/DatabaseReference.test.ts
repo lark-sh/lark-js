@@ -98,6 +98,16 @@ describe('DatabaseReference', () => {
       expect(db._sendUpdate).toHaveBeenCalledWith('/players/abc', { score: 10 });
     });
 
+    it('set(), update() and setWithPriority() reject NaN without writing', async () => {
+      const db = createMockDb();
+      const ref = new DatabaseReference(db, 'players/abc');
+      await expect(ref.set({ score: NaN })).rejects.toThrow(LarkError);
+      await expect(ref.update({ score: NaN })).rejects.toThrow(LarkError);
+      await expect(ref.setWithPriority(NaN, 1)).rejects.toThrow(LarkError);
+      expect(db._sendSet).not.toHaveBeenCalled();
+      expect(db._sendUpdate).not.toHaveBeenCalled();
+    });
+
     it('remove() calls _sendDelete with normalized path', async () => {
       const db = createMockDb();
       const ref = new DatabaseReference(db, 'players/abc');
@@ -231,6 +241,23 @@ describe('DatabaseReference', () => {
       const ref = new DatabaseReference(db, 'players/abc');
       const od = ref.onDisconnect();
       expect(od).toBeDefined();
+    });
+
+    it('rejects NaN without registering anything', async () => {
+      const db = createMockDb();
+      const od = new DatabaseReference(db, 'players/abc').onDisconnect();
+      await expect(od.set({ score: NaN })).rejects.toThrow(LarkError);
+      await expect(od.update({ score: NaN })).rejects.toThrow(LarkError);
+      await expect(od.setWithPriority({ score: 1 }, NaN)).rejects.toThrow(LarkError);
+      expect(db._sendOnDisconnect).not.toHaveBeenCalled();
+    });
+
+    it('still sends valid values', async () => {
+      const db = createMockDb();
+      const od = new DatabaseReference(db, 'players/abc').onDisconnect();
+      await od.set(null);
+      await od.update({ online: false, 'status/left': { '.sv': 'timestamp' } });
+      expect(db._sendOnDisconnect).toHaveBeenCalledTimes(2);
     });
   });
 
