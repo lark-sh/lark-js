@@ -214,9 +214,11 @@ export function validateValue(value: unknown, context?: string, path: string = '
 /**
  * Validate data for a write operation.
  * Validates both the value and any nested keys.
+ *
+ * @param path - Where the value sits in the write, for error messages
  */
-export function validateWriteData(value: unknown, context?: string): void {
-  validateValue(value, context);
+export function validateWriteData(value: unknown, context?: string, path?: string): void {
+  validateValue(value, context, path);
 }
 
 /**

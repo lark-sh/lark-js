@@ -4,7 +4,7 @@
 
 import type { LarkDatabase } from './LarkDatabase';
 import { OnDisconnectAction } from './protocol/constants';
-import { validateWriteData } from './utils/validation';
+import { validateKey, validatePath, validateWriteData } from './utils/validation';
 
 export class OnDisconnect {
   private readonly _db: LarkDatabase;
@@ -27,8 +27,13 @@ export class OnDisconnect {
    * Update values when disconnected.
    */
   async update(values: Record<string, unknown>): Promise<void> {
-    for (const value of Object.values(values)) {
-      validateWriteData(value, 'onDisconnect.update');
+    for (const [key, value] of Object.entries(values)) {
+      if (key.includes('/')) {
+        validatePath(key, 'onDisconnect.update');
+      } else if (key !== '.priority') {
+        validateKey(key, 'onDisconnect.update');
+      }
+      validateWriteData(value, 'onDisconnect.update', key);
     }
     await this._db._sendOnDisconnect(this._path, OnDisconnectAction.UPDATE, values);
   }

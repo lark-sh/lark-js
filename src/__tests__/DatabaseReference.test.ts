@@ -108,6 +108,13 @@ describe('DatabaseReference', () => {
       expect(db._sendUpdate).not.toHaveBeenCalled();
     });
 
+    it('update() names the field in the error', async () => {
+      const ref = new DatabaseReference(createMockDb(), 'players/abc');
+      await expect(ref.update({ score: NaN })).rejects.toThrow('update: invalid number at "score": NaN');
+      await expect(ref.update({ stats: { score: NaN } })).rejects.toThrow('at "stats/score": NaN');
+      await expect(ref.update({ '/stats/score': NaN })).rejects.toThrow('at "/stats/score": NaN');
+    });
+
     it('remove() calls _sendDelete with normalized path', async () => {
       const db = createMockDb();
       const ref = new DatabaseReference(db, 'players/abc');
@@ -250,6 +257,27 @@ describe('DatabaseReference', () => {
       await expect(od.update({ score: NaN })).rejects.toThrow(LarkError);
       await expect(od.setWithPriority({ score: 1 }, NaN)).rejects.toThrow(LarkError);
       expect(db._sendOnDisconnect).not.toHaveBeenCalled();
+    });
+
+    it('update() names the field in the error', async () => {
+      const od = new DatabaseReference(createMockDb(), 'players/abc').onDisconnect();
+      await expect(od.update({ score: NaN })).rejects.toThrow('onDisconnect.update: invalid number at "score": NaN');
+    });
+
+    it('update() rejects invalid keys without registering anything', async () => {
+      const db = createMockDb();
+      const od = new DatabaseReference(db, 'players/abc').onDisconnect();
+      for (const key of ['a.b', 'a$', '', 'status/a.b']) {
+        await expect(od.update({ [key]: 1 })).rejects.toThrow(LarkError);
+      }
+      expect(db._sendOnDisconnect).not.toHaveBeenCalled();
+    });
+
+    it('update() accepts .priority', async () => {
+      const db = createMockDb();
+      const values = { '.priority': 1, 'status/.priority': 2 };
+      await new DatabaseReference(db, 'players/abc').onDisconnect().update(values);
+      expect(db._sendOnDisconnect).toHaveBeenCalledWith('/players/abc', 'u', values);
     });
 
     it('still sends valid values', async () => {

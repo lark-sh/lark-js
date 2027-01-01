@@ -324,7 +324,7 @@ export class DatabaseReference {
         validateKey(key, 'update');
       }
       if (value !== null) {
-        validateWriteData(value, 'update');
+        validateWriteData(value, 'update', key);
       }
     }
 
