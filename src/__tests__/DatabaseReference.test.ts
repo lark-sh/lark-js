@@ -3,6 +3,7 @@ import { DatabaseReference } from '../DatabaseReference';
 import type { LarkDatabase } from '../LarkDatabase';
 import type { DataSnapshot } from '../DataSnapshot';
 import { LarkError } from '../LarkError';
+import { DatabaseReference as V8DatabaseReference } from '../fb-v8';
 
 // Mock LarkDatabase
 const createMockDb = () => {
@@ -131,6 +132,21 @@ describe('DatabaseReference', () => {
       expect(result).toBeInstanceOf(DatabaseReference);
       expect((result as DatabaseReference).path).toMatch(/^\/chat\/-/);
       // Should not call any send method
+      expect(db._sendSet).not.toHaveBeenCalled();
+    });
+
+    it('push() without value can be awaited', async () => {
+      const db = createMockDb();
+      const ref = new DatabaseReference(db, 'chat');
+      const pushed = ref.push();
+      const resolved = await pushed;
+      expect(resolved).toBeInstanceOf(DatabaseReference);
+      expect(resolved.path).toBe(pushed.path);
+
+      const v8Pushed = new V8DatabaseReference(db as any, ref).push();
+      const v8Resolved = await v8Pushed;
+      expect(v8Resolved).toBeInstanceOf(V8DatabaseReference);
+      expect(v8Resolved.key).toBe(v8Pushed.key);
       expect(db._sendSet).not.toHaveBeenCalled();
     });
 

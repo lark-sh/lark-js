@@ -392,7 +392,7 @@ export class DatabaseReference {
    * // Without value - returns ThenableReference, resolves immediately
    * const pushed = ref.push();
    * console.log(pushed.key); // "-Abc123..." (available immediately)
-   * await pushed; // Resolves immediately to the same reference
+   * await pushed; // Resolves immediately to a plain reference to the same path
    *
    * // With value - returns ThenableReference, resolves after write
    * const pushed2 = ref.push({ name: 'Alice' });
@@ -1211,8 +1211,9 @@ export class ThenableReference extends DatabaseReference implements PromiseLike<
     promise?: Promise<DatabaseReference>
   ) {
     super(db, path);
-    // If no promise provided, resolve immediately with this reference
-    this._promise = promise ?? Promise.resolve(this);
+    // If no promise provided, resolve immediately with a plain reference to the same path.
+    // Resolving with `this` would never settle: it is thenable, so it would wait on itself.
+    this._promise = promise ?? Promise.resolve(new DatabaseReference(db, path));
   }
 
   then<TResult1 = DatabaseReference, TResult2 = never>(
