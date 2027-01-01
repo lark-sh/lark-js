@@ -57,8 +57,10 @@ export class OnDisconnect {
    * Priority is injected as `.priority` into the value object.
    */
   async setWithPriority(value: unknown, priority: number | string): Promise<void> {
+    validateWriteData(value, 'onDisconnect.setWithPriority');
+
     // Priority can only be set on objects
-    if (value === null || value === undefined) {
+    if (value === null) {
       await this._db._sendOnDisconnect(this._path, OnDisconnectAction.SET, value);
       return;
     }

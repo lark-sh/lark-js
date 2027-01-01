@@ -108,6 +108,18 @@ describe('DatabaseReference', () => {
       expect(db._sendUpdate).not.toHaveBeenCalled();
     });
 
+    it('writes reject undefined without sending', async () => {
+      const db = createMockDb();
+      const ref = new DatabaseReference(db, 'players/abc');
+      await expect(ref.set(undefined)).rejects.toThrow(LarkError);
+      await expect(ref.set({ name: undefined })).rejects.toThrow(LarkError);
+      await expect(ref.update({ name: undefined })).rejects.toThrow('update: value at "name" is undefined');
+      await expect(ref.push({ name: undefined })).rejects.toThrow(LarkError);
+      await expect(ref.setWithPriority(undefined, 1)).rejects.toThrow(LarkError);
+      expect(db._sendSet).not.toHaveBeenCalled();
+      expect(db._sendUpdate).not.toHaveBeenCalled();
+    });
+
     it('update() names the field in the error', async () => {
       const ref = new DatabaseReference(createMockDb(), 'players/abc');
       await expect(ref.update({ score: NaN })).rejects.toThrow('update: invalid number at "score": NaN');
@@ -270,6 +282,16 @@ describe('DatabaseReference', () => {
       for (const key of ['a.b', 'a$', '', 'status/a.b']) {
         await expect(od.update({ [key]: 1 })).rejects.toThrow(LarkError);
       }
+      expect(db._sendOnDisconnect).not.toHaveBeenCalled();
+    });
+
+    it('rejects undefined without registering anything', async () => {
+      const db = createMockDb();
+      const od = new DatabaseReference(db, 'players/abc').onDisconnect();
+      await expect(od.set(undefined)).rejects.toThrow(LarkError);
+      await expect(od.update({ online: undefined })).rejects.toThrow(LarkError);
+      await expect(od.setWithPriority(undefined, 1)).rejects.toThrow(LarkError);
+      await expect(od.setWithPriority({ online: false }, undefined as any)).rejects.toThrow(LarkError);
       expect(db._sendOnDisconnect).not.toHaveBeenCalled();
     });
 

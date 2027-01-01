@@ -139,6 +139,8 @@ await ref.setWithPriority({ name: 'Alice' }, 10);
 await ref.setPriority(20);
 ```
 
+Writes reject `undefined`, `NaN` and `Infinity` with `invalid_data`, and nothing is sent. Leave out a field you don't want to write, or use `null` to delete it.
+
 ### Real-time Subscriptions
 
 ```typescript
