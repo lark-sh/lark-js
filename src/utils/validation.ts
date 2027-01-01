@@ -6,6 +6,7 @@
  *   or ASCII control characters (0-31, 127)
  *   Note: . is allowed as first character for special keys (.priority, .value, .sv)
  * - String values: Max 10 MB, no control character restriction
+ * - Numbers: finite only, JSON has no NaN or Infinity
  */
 
 import { LarkError } from '../LarkError';
@@ -129,6 +130,7 @@ export function validatePath(path: string, context?: string): void {
 /**
  * Validate a value recursively.
  * - String values: max 10 MB (no control character restriction)
+ * - Numbers must be finite: JSON turns NaN and Infinity into null, which would delete the data
  * - Object keys are validated as keys
  * - .value can only coexist with .priority
  *
@@ -154,7 +156,17 @@ export function validateValue(value: unknown, context?: string, path: string = '
     return;
   }
 
-  if (typeof value === 'number' || typeof value === 'boolean') {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new LarkError(
+        ErrorCode.INVALID_DATA,
+        `${prefix}invalid number${location}: ${value} (NaN and Infinity cannot be stored)`
+      );
+    }
+    return;
+  }
+
+  if (typeof value === 'boolean') {
     return;
   }
 
@@ -202,9 +214,11 @@ export function validateValue(value: unknown, context?: string, path: string = '
 /**
  * Validate data for a write operation.
  * Validates both the value and any nested keys.
+ *
+ * @param path - Where the value sits in the write, for error messages
  */
-export function validateWriteData(value: unknown, context?: string): void {
-  validateValue(value, context);
+export function validateWriteData(value: unknown, context?: string, path?: string): void {
+  validateValue(value, context, path);
 }
 
 /**

@@ -4,6 +4,7 @@
 
 import type { LarkDatabase } from './LarkDatabase';
 import { OnDisconnectAction } from './protocol/constants';
+import { validateKey, validatePath, validateWriteData } from './utils/validation';
 
 export class OnDisconnect {
   private readonly _db: LarkDatabase;
@@ -18,6 +19,7 @@ export class OnDisconnect {
    * Set a value when disconnected.
    */
   async set(value: unknown): Promise<void> {
+    validateWriteData(value, 'onDisconnect.set');
     await this._db._sendOnDisconnect(this._path, OnDisconnectAction.SET, value);
   }
 
@@ -25,6 +27,14 @@ export class OnDisconnect {
    * Update values when disconnected.
    */
   async update(values: Record<string, unknown>): Promise<void> {
+    for (const [key, value] of Object.entries(values)) {
+      if (key.includes('/')) {
+        validatePath(key, 'onDisconnect.update');
+      } else if (key !== '.priority') {
+        validateKey(key, 'onDisconnect.update');
+      }
+      validateWriteData(value, 'onDisconnect.update', key);
+    }
     await this._db._sendOnDisconnect(this._path, OnDisconnectAction.UPDATE, values);
   }
 
@@ -59,6 +69,7 @@ export class OnDisconnect {
 
     // Inject .priority into the value
     const valueWithPriority = { ...(value as Record<string, unknown>), '.priority': priority };
+    validateWriteData(valueWithPriority, 'onDisconnect.setWithPriority');
     await this._db._sendOnDisconnect(this._path, OnDisconnectAction.SET, valueWithPriority);
   }
 }

@@ -179,6 +179,14 @@ describe('DatabaseReference.transaction()', () => {
       expect(db._sendTransaction).not.toHaveBeenCalled();
     });
 
+    it('rejects NaN from the update function without writing', async () => {
+      const db = createMockDb();
+      const ref = new DatabaseReference(db, 'counter');
+
+      await expect(ref.transaction((current) => current - (undefined as any))).rejects.toThrow(LarkError);
+      expect(db._sendTransaction).not.toHaveBeenCalled();
+    });
+
     it('retries on condition_failed error', async () => {
       const db = createMockDb();
       const ref = new DatabaseReference(db, 'counter');

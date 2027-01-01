@@ -324,7 +324,7 @@ export class DatabaseReference {
         validateKey(key, 'update');
       }
       if (value !== null) {
-        validateWriteData(value, 'update');
+        validateWriteData(value, 'update', key);
       }
     }
 
@@ -555,6 +555,7 @@ export class DatabaseReference {
           snapshot: currentSnapshot,
         };
       }
+      validateWriteData(newValue, 'transaction');
 
       // Step 4: Build condition based on RAW value type (includes priority metadata)
       // Primitives use direct value comparison, complex values use hash
